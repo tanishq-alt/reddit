@@ -1,0 +1,64 @@
+name: Reddit Poster
+
+on:
+  schedule:
+    - cron: '0 * * * *'   # top of every UTC hour
+  workflow_dispatch:        # allow manual trigger for testing
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Python deps
+        run: pip install -r requirements.txt
+
+      - name: Fetch due posts from API
+        id: fetch
+        run: |
+          RESPONSE=$(curl -sf \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ secrets.NEXT_PUBLIC_APP_URL }}/api/posts/due" \
+            --max-time 20)
+
+          # Write to file to avoid GitHub output size limits
+          echo "$RESPONSE" > /tmp/due_posts.json
+
+          PAUSED=$(python3 -c "import json; d=json.load(open('/tmp/due_posts.json')); print(str(d.get('paused', False)))")
+          COUNT=$(python3 -c "import json; d=json.load(open('/tmp/due_posts.json')); print(len(d.get('posts', [])))")
+
+          echo "paused=$PAUSED" >> "$GITHUB_OUTPUT"
+          echo "count=$COUNT"   >> "$GITHUB_OUTPUT"
+          echo "Paused: $PAUSED | Posts due: $COUNT"
+
+      - name: Skip if paused or empty
+        if: steps.fetch.outputs.paused == 'True' || steps.fetch.outputs.count == '0'
+        run: |
+          echo "Agent paused or no posts due. Exiting."
+          exit 0
+
+      - name: Post to Reddit
+        if: steps.fetch.outputs.paused != 'True' && steps.fetch.outputs.count != '0'
+        env:
+          REDDIT_CLIENT_ID:     ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+          REDDIT_USERNAME:      ${{ secrets.REDDIT_USERNAME }}
+          REDDIT_PASSWORD:      ${{ secrets.REDDIT_PASSWORD }}
+          REDDIT_USER_AGENT:    ${{ secrets.REDDIT_USER_AGENT }}
+          APP_URL:              ${{ secrets.NEXT_PUBLIC_APP_URL }}
+          CRON_SECRET:          ${{ secrets.CRON_SECRET }}
+          DUE_POSTS_JSON:       ""
+        run: |
+          # Pass JSON via env var (read from file to handle large bodies)
+          export DUE_POSTS_JSON=$(cat /tmp/due_posts.json)
+          python3 scripts/post_reddit.py
